@@ -1,0 +1,1045 @@
+import os
+import math
+import json
+import random
+from typing import List, Tuple, Dict, Optional, Union
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, random_split
+from torch.optim import Optimizer
+from torch.optim.lr_scheduler import _LRScheduler
+import torch.cuda.amp as amp
+import cv2
+from PIL import Image
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+from torchmetrics.detection import MeanAveragePrecision
+import matplotlib.pyplot as plt
+
+
+class Configuration:
+    """Configuration manager for IV-YOLO with modular parameter handling"""
+    def __init__(self, config_path: Optional[str] = None):
+        self.defaults = {
+            "model": {
+                "num_classes": 1,
+                "img_size": 640,
+                "backbone": {
+                    "initial_channels": 32,
+                    "expansion_ratios": [2, 2, 2],  # 32→64→128→256
+                    "c3k2_bottlenecks": 2,
+                    "msiv": {
+                        "K": 3,
+                        "alpha_range": (0.5, 1.5),
+                        "beta": 0.1,
+                        "kernel_sizes": [3, 5, 7]
+                    }
+                },
+                "gfen": {
+                    "fusion_stages": 2,
+                    "channel_reduction": 0.5
+                },
+                "head": {
+                    "use_sigmoid": True,
+                    "conf_threshold": 0.001
+                }
+            },
+            "training": {
+                "epochs": 100,
+                "batch_size": 16,
+                "lr": 1e-4,
+                "weight_decay": 5e-4,
+                "momentum": 0.937,
+                "warmup_epochs": 3,
+                "grad_clip": 10.0,
+                "mixed_precision": True,
+                "ema_decay": 0.9999
+            },
+            "data": {
+                "img_dir": "./DRPD/images",
+                "label_dir": "./DRPD/labels",
+                "val_split": 0.2,
+                "augmentation": {
+                    "resize": True,
+                    "random_crop": True,
+                    "hflip": 0.5,
+                    "vflip": 0.3,
+                    "rotate": (-15, 15),
+                    "brightness": 0.2,
+                    "contrast": 0.2,
+                    "hue": 10,
+                    "saturation": 15,
+                    "blur": (3, 7),
+                    "noise": 0.01
+                }
+            },
+            "logging": {
+                "save_dir": "./runs/iv_yolo",
+                "log_interval": 10,
+                "val_interval": 5,
+                "save_best_metric": "ap75"
+            }
+        }
+        
+        if config_path and os.path.exists(config_path):
+            with open(config_path, "r") as f:
+                self.config = self._merge(self.defaults, json.load(f))
+        else:
+            self.config = self.defaults
+
+    def _merge(self, base: Dict, update: Dict) -> Dict:
+        merged = base.copy()
+        for k, v in update.items():
+            if isinstance(v, dict) and k in merged and isinstance(merged[k], dict):
+                merged[k] = self._merge(merged[k], v)
+            else:
+                merged[k] = v
+        return merged
+
+    def get(self, key: str, default=None):
+        keys = key.split(".")
+        value = self.config
+        for k in keys:
+            if k not in value:
+                return default
+            value = value[k]
+        return value
+
+
+class DyT(nn.Module):
+    """Dynamic Tanh Normalization module with configurable parameters"""
+    def __init__(self, in_channels: int, init_alpha: float = 1.0, init_gamma: float = 1.0):
+        super().__init__()
+        self.alpha = nn.Parameter(torch.tensor(init_alpha, dtype=torch.float32))
+        self.gamma = nn.Parameter(torch.full((in_channels,), init_gamma, dtype=torch.float32))
+        self.beta = nn.Parameter(torch.zeros(in_channels, dtype=torch.float32))
+        
+        self.gamma = nn.Parameter(self.gamma.view(1, -1, 1, 1))
+        self.beta = nn.Parameter(self.beta.view(1, -1, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.gamma * torch.tanh(self.alpha * x) + self.beta
+
+
+class MSIVConv(nn.Module):
+    """Multi-Scale Information Vortex Convolution with advanced kernel generation"""
+    def __init__(self, 
+                 in_channels: int, 
+                 config: Configuration,
+                 groups: int = 1):
+        super().__init__()
+        self.K = config.get("model.backbone.msiv.K")
+        self.alpha_range = config.get("model.backbone.msiv.alpha_range")
+        self.beta = config.get("model.backbone.msiv.beta")
+        self.kernel_sizes = config.get("model.backbone.msiv.kernel_sizes")
+        self.in_channels = in_channels
+        self.groups = groups
+        
+        self.vortex_kernels = self._generate_vortex_kernels()
+        self.convs = nn.ModuleList([
+            nn.Conv2d(
+                in_channels, 
+                in_channels, 
+                k, 
+                padding=k//2, 
+                groups=in_channels // groups if groups > 1 else in_channels
+            ) for k in self.kernel_sizes
+        ])
+        
+        self.dyt = DyT(in_channels)
+        self.act = nn.SiLU()
+        
+        self.attention = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(in_channels * self.K, self.K, 1, bias=False),
+            nn.BatchNorm2d(self.K),
+            nn.SiLU(),
+            nn.Conv2d(self.K, self.K, 1, bias=False),
+            nn.Sigmoid()
+        )
+
+    def _generate_vortex_kernels(self) -> List[nn.Parameter]:
+        kernels = []
+        for k_idx in range(1, self.K + 1):
+            alpha = random.uniform(*self.alpha_range)
+            theta_k = alpha * k_idx * math.pi / (2 * self.K)
+            theta_k = np.clip(theta_k, math.pi/12, math.pi/3)
+            
+            kernel_size = self.kernel_sizes[k_idx - 1]
+            x = np.arange(-kernel_size//2, kernel_size//2 + 1)
+            y = np.arange(-kernel_size//2, kernel_size//2 + 1)
+            xx, yy = np.meshgrid(x, y, indexing='ij')
+            
+            sigma1 = kernel_size / 6.0
+            sigma2 = kernel_size / 12.0
+            gaussian_base = np.exp(-(xx**2 + yy**2) / (2 * sigma1**2))
+            
+            rot_xx = xx * np.cos(theta_k) - yy * np.sin(theta_k)
+            rot_yy = xx * np.sin(theta_k) + yy * np.cos(theta_k)
+            vortex = gaussian_base * np.exp(-(rot_xx**2 + rot_yy**2) / (2 * sigma2**2))
+            
+            vortex = vortex / (vortex.sum() + 1e-8)
+            kernel = torch.tensor(vortex, dtype=torch.float32).view(1, 1, kernel_size, kernel_size)
+            kernels.append(nn.Parameter(kernel, requires_grad=False))
+        return kernels
+
+    def _channel_spatial_reorg(self, 
+                             x: torch.Tensor, 
+                             theta_k: float, 
+                             H: int, 
+                             W: int) -> torch.Tensor:
+        B, C, _, _ = x.shape
+        device = x.device
+        
+        i = torch.linspace(0, H-1, H, device=device).view(1, 1, H, 1).repeat(B, 1, 1, W)
+        j = torch.linspace(0, W-1, W, device=device).view(1, 1, 1, W).repeat(B, 1, H, 1)
+        
+        ch_idx = (i * torch.sin(theta_k) + j * torch.cos(theta_k)) % C
+        ch_idx = ch_idx.long().permute(0, 1, 3, 2).reshape(B, 1, H, W).expand(B, C, H, W)
+        x_ch = torch.gather(x, dim=1, index=ch_idx)
+        
+        delta_i = self.beta * (i - H/2) * (j - W/2) * torch.sin(theta_k)
+        delta_j = self.beta * (i - H/2) * (j - W/2) * torch.cos(theta_k)
+        
+        grid_i = (i + delta_i) / (H - 1) * 2 - 1
+        grid_j = (j + delta_j) / (W - 1) * 2 - 1
+        grid = torch.stack([grid_j, grid_i], dim=-1).squeeze(1)
+        
+        x_sp = F.grid_sample(
+            x_ch, 
+            grid, 
+            mode='bilinear', 
+            padding_mode='border', 
+            align_corners=True
+        )
+        return x_sp
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        residual = x
+        group_features = []
+        
+        for k_idx in range(self.K):
+            kernel = self.vortex_kernels[k_idx]
+            conv = self.convs[k_idx]
+            alpha = random.uniform(*self.alpha_range) if self.training else (self.alpha_range[0] + self.alpha_range[1])/2
+            theta_k = alpha * (k_idx + 1) * math.pi / (2 * self.K)
+            theta_k = np.clip(theta_k, math.pi/12, math.pi/3)
+            
+            x_conv = conv(x * kernel.expand_as(x[:, :1, ...]))
+            x_conv = x_conv + x
+            
+            x_reorg = self._channel_spatial_reorg(x_conv, theta_k, H, W)
+            x_reorg = self.dyt(x_reorg)
+            x_reorg = self.act(x_reorg)
+            
+            group_features.append(x_reorg)
+        
+        fused = torch.cat(group_features, dim=1)
+        attn_weight = self.attention(fused)
+        
+        out = torch.zeros_like(group_features[0])
+        for k in range(self.K):
+            out += attn_weight[:, k:k+1, ...] * group_features[k]
+        
+        return self.act(out + residual)
+
+
+class C3K2(nn.Module):
+    """Enhanced C3K2 module with configurable bottlenecks and group convolution"""
+    def __init__(self, 
+                 in_channels: int, 
+                 out_channels: int, 
+                 config: Configuration,
+                 shortcut: bool = True, 
+                 groups: int = 1):
+        super().__init__()
+        self.shortcut = shortcut
+        self.bottlenecks = config.get("model.backbone.c3k2_bottlenecks")
+        mid_channels = out_channels // 2
+        
+        self.main = nn.Sequential()
+        self.main.add_module("conv1", nn.Conv2d(in_channels, mid_channels, 1, 1, 0))
+        self.main.add_module("dyt1", DyT(mid_channels))
+        self.main.add_module("act1", nn.SiLU())
+        
+        for i in range(self.bottlenecks):
+            self.main.add_module(
+                f"conv_{i+2}", 
+                nn.Conv2d(mid_channels, mid_channels, 3, 1, 1, groups=groups)
+            )
+            self.main.add_module(f"dyt_{i+2}", DyT(mid_channels))
+            self.main.add_module(f"act_{i+2}", nn.SiLU())
+        
+        self.shortcut_conv = nn.Sequential(
+            nn.Conv2d(in_channels, mid_channels, 1, 1, 0),
+            DyT(mid_channels)
+        ) if in_channels != mid_channels else nn.Identity()
+        
+        self.out_conv = nn.Sequential(
+            nn.Conv2d(
+                mid_channels * 2 if shortcut else mid_channels,
+                out_channels,
+                1, 1, 0
+            ),
+            DyT(out_channels),
+            nn.SiLU()
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        main_out = self.main(x)
+        if self.shortcut:
+            shortcut_out = self.shortcut_conv(x)
+            return self.out_conv(torch.cat([main_out, shortcut_out], dim=1))
+        return self.out_conv(main_out)
+
+
+class GFEN(nn.Module):
+    """Gradient Fusion Enhancement Network with multi-stage fusion"""
+    def __init__(self, 
+                 in_channels_list: List[int], 
+                 config: Configuration):
+        super().__init__()
+        self.stages = config.get("model.gfen.fusion_stages")
+        self.reduction = config.get("model.gfen.channel_reduction")
+        self.out_channels = [int(c * self.reduction) for c in in_channels_list]
+        
+        self.adjust_layers = nn.ModuleList()
+        self.msiv_blocks = nn.ModuleList()
+        self.c3k2_blocks = nn.ModuleList()
+        
+        for i in range(self.stages):
+            in1 = in_channels_list[i]
+            in2 = in_channels_list[i+1]
+            adj_out = self.out_channels[i]
+            
+            self.adjust_layers.append(nn.Sequential(
+                nn.Conv2d(in1, adj_out, 1, 1, 0),
+                DyT(adj_out),
+                nn.SiLU()
+            ))
+            self.adjust_layers.append(nn.Sequential(
+                nn.Conv2d(in2, adj_out, 1, 1, 0),
+                DyT(adj_out),
+                nn.SiLU()
+            ))
+            
+            self.msiv_blocks.append(MSIVConv(adj_out * 2, config))
+            self.c3k2_blocks.append(C3K2(adj_out * 2, self.out_channels[i+1], config))
+        
+        self.final_adjust = nn.ModuleList([
+            nn.Conv2d(self.out_channels[i], self.out_channels[i], 1, 1, 0)
+            for i in range(len(in_channels_list))
+        ])
+
+    def forward(self, features: List[torch.Tensor]) -> List[torch.Tensor]:
+        fused_features = []
+        current = features[0]
+        
+        for i in range(self.stages):
+            feat1 = self.adjust_layers[2*i](current)
+            feat2 = self.adjust_layers[2*i + 1](features[i+1])
+            
+            feat1_up = F.interpolate(
+                feat1, 
+                size=feat2.shape[2:], 
+                mode='bilinear', 
+                align_corners=True
+            )
+            concat = torch.cat([feat1_up, feat2], dim=1)
+            
+            fused = self.msiv_blocks[i](concat)
+            current = self.c3k2_blocks[i](fused)
+            fused_features.append(current)
+        
+        output = []
+        for i in range(len(self.final_adjust)):
+            if i < len(fused_features):
+                out_feat = self.final_adjust[i](fused_features[i])
+                output.append(F.interpolate(
+                    out_feat, 
+                    size=features[i].shape[2:], 
+                    mode='bilinear', 
+                    align_corners=True
+                ))
+            else:
+                output.append(self.final_adjust[i](current))
+        
+        return output[:len(features)]
+
+
+class DetectionHead(nn.Module):
+    """Multi-scale detection head with configurable output processing"""
+    def __init__(self, 
+                 in_channels_list: List[int], 
+                 num_classes: int, 
+                 use_sigmoid: bool = True):
+        super().__init__()
+        self.num_classes = num_classes
+        self.use_sigmoid = use_sigmoid
+        self.heads = nn.ModuleList()
+        
+        for c in in_channels_list:
+            self.heads.append(nn.Conv2d(
+                c, 
+                5 + num_classes, 
+                1, 1, 0
+            ))
+        
+        self.init_weights()
+
+    def init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='silu')
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+    def forward(self, features: List[torch.Tensor]) -> torch.Tensor:
+        outputs = []
+        for feat, head in zip(features, self.heads):
+            pred = head(feat)
+            B, C, H, W = pred.shape
+            pred = pred.permute(0, 2, 3, 1).reshape(B, H * W, C)
+            outputs.append(pred)
+        
+        return torch.cat(outputs, dim=1)
+
+
+class IV_YOLO(nn.Module):
+    """IV-YOLO: Information Vortex-based YOLO for rice detection"""
+    def __init__(self, config: Configuration):
+        super().__init__()
+        self.config = config
+        self.num_classes = config.get("model.num_classes")
+        self.img_size = config.get("model.img_size")
+        
+        self.backbone = self._build_backbone()
+        self.backbone_out_channels = self._get_backbone_out_channels()
+        self.gfen = GFEN(self.backbone_out_channels, config)
+        self.head = DetectionHead(
+            self.backbone_out_channels, 
+            self.num_classes,
+            config.get("model.head.use_sigmoid")
+        )
+
+    def _build_backbone(self) -> nn.Sequential:
+        backbone = nn.Sequential()
+        in_channels = 3
+        current_channels = self.config.get("model.backbone.initial_channels")
+        expansion_ratios = self.config.get("model.backbone.expansion_ratios")
+        
+        backbone.add_module("stem_conv1", nn.Conv2d(in_channels, current_channels, 3, 1, 1))
+        backbone.add_module("stem_dyt1", DyT(current_channels))
+        backbone.add_module("stem_act1", nn.SiLU())
+        backbone.add_module("stem_conv2", nn.Conv2d(current_channels, current_channels, 3, 1, 1))
+        backbone.add_module("stem_dyt2", DyT(current_channels))
+        backbone.add_module("stem_act2", nn.SiLU())
+        backbone.add_module("stem_pool", nn.MaxPool2d(2, 2))
+        
+        for i, ratio in enumerate(expansion_ratios):
+            out_channels = current_channels * ratio
+            backbone.add_module(f"c3k2_{i}", C3K2(current_channels, out_channels, self.config))
+            backbone.add_module(f"msiv_{i}", MSIVConv(out_channels, self.config))
+            backbone.add_module(f"pool_{i}", nn.MaxPool2d(2, 2))
+            current_channels = out_channels
+        
+        backbone.add_module("sppf_conv", nn.Conv2d(current_channels, current_channels, 1, 1, 0))
+        backbone.add_module("sppf_dyt", DyT(current_channels))
+        backbone.add_module("sppf_act", nn.SiLU())
+        backbone.add_module("sppf_pool1", nn.MaxPool2d(5, 1, 2))
+        backbone.add_module("sppf_pool2", nn.MaxPool2d(5, 1, 2))
+        
+        return backbone
+
+    def _get_backbone_out_channels(self) -> List[int]:
+        channels = []
+        current = self.config.get("model.backbone.initial_channels")
+        ratios = self.config.get("model.backbone.expansion_ratios")
+        
+        for i, ratio in enumerate(ratios):
+            current *= ratio
+            channels.append(current)
+        
+        return channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = []
+        for name, module in self.backbone.named_modules():
+            if isinstance(module, nn.MaxPool2d) and "stem" not in name:
+                features.append(x)
+            x = module(x)
+        features.append(x)
+        
+        fused = self.gfen(features)
+        return self.head(fused)
+
+
+class DRPDDataset(Dataset):
+    """DRPD Dataset with advanced augmentation pipeline"""
+    def __init__(self, 
+                 img_dir: str, 
+                 label_dir: str, 
+                 config: Configuration, 
+                 is_train: bool = True):
+        self.img_dir = img_dir
+        self.label_dir = label_dir
+        self.config = config
+        self.is_train = is_train
+        self.img_size = config.get("model.img_size")
+        self.aug_cfg = config.get("data.augmentation")
+        
+        self.img_paths = [
+            f for f in os.listdir(img_dir) 
+            if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
+        ]
+        self._validate_dataset()
+        self.transform = self._build_transforms()
+
+    def _validate_dataset(self):
+        invalid = []
+        for img_path in self.img_paths:
+            label_path = os.path.join(
+                self.label_dir, 
+                os.path.splitext(img_path)[0] + ".txt"
+            )
+            if not os.path.exists(label_path):
+                invalid.append(img_path)
+        if invalid:
+            print(f"Warning: {len(invalid)} images have no labels and will be skipped")
+            self.img_paths = [p for p in self.img_paths if p not in invalid]
+
+    def _build_transforms(self) -> A.Compose:
+        transforms = []
+        
+        if self.is_train:
+            if self.aug_cfg["random_crop"]:
+                transforms.append(A.RandomResizedCrop(
+                    self.img_size, self.img_size,
+                    scale=(0.8, 1.2), ratio=(0.75, 1.33)
+                ))
+            else:
+                transforms.append(A.Resize(self.img_size, self.img_size))
+            
+            if self.aug_cfg["hflip"] > 0:
+                transforms.append(A.HorizontalFlip(p=self.aug_cfg["hflip"]))
+            if self.aug_cfg["vflip"] > 0:
+                transforms.append(A.VerticalFlip(p=self.aug_cfg["vflip"]))
+            if self.aug_cfg["rotate"] is not None:
+                transforms.append(A.Rotate(
+                    limit=self.aug_cfg["rotate"],
+                    border_mode=cv2.BORDER_CONSTANT,
+                    value=0,
+                    p=0.5
+                ))
+            
+            transforms.extend([
+                A.RandomBrightnessContrast(
+                    brightness_limit=self.aug_cfg["brightness"],
+                    contrast_limit=self.aug_cfg["contrast"],
+                    p=0.4
+                ),
+                A.HueSaturationValue(
+                    hue_shift_limit=self.aug_cfg["hue"],
+                    sat_shift_limit=self.aug_cfg["saturation"],
+                    val_shift_limit=0,
+                    p=0.3
+                )
+            ])
+            
+            if self.aug_cfg["blur"] is not None:
+                transforms.append(A.GaussianBlur(
+                    blur_limit=self.aug_cfg["blur"],
+                    p=0.2
+                ))
+            if self.aug_cfg["noise"] > 0:
+                transforms.append(A.GaussNoise(
+                    var_limit=(0, self.aug_cfg["noise"]),
+                    p=0.1
+                ))
+        else:
+            transforms.append(A.Resize(self.img_size, self.img_size))
+        
+        transforms.extend([
+            A.Normalize(
+                mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225]
+            ),
+            ToTensorV2()
+        ])
+        
+        return A.Compose(transforms, bbox_params=A.BboxParams(
+            format='yolo',
+            label_fields=['class_labels']
+        ))
+
+    def __len__(self) -> int:
+        return len(self.img_paths)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        img_name = self.img_paths[idx]
+        img_path = os.path.join(self.img_dir, img_name)
+        label_path = os.path.join(
+            self.label_dir, 
+            os.path.splitext(img_name)[0] + ".txt"
+        )
+        
+        img = cv2.imread(img_path)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        H, W = img.shape[:2]
+        
+        labels = []
+        if os.path.exists(label_path):
+            with open(label_path, "r") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) != 5:
+                        continue
+                    cls, xc, yc, w, h = map(float, parts)
+                    labels.append([cls, xc, yc, w, h])
+        
+        bboxes = [[l[1], l[2], l[3], l[4]] for l in labels]
+        class_labels = [l[0] for l in labels]
+        
+        transformed = self.transform(
+            image=img,
+            bboxes=bboxes,
+            class_labels=class_labels
+        )
+        
+        img_tensor = transformed["image"]
+        transformed_bboxes = transformed["bboxes"]
+        transformed_classes = transformed["class_labels"]
+        
+        label_tensor = torch.zeros((len(transformed_bboxes), 5), dtype=torch.float32)
+        for i, (bbox, cls) in enumerate(zip(transformed_bboxes, transformed_classes)):
+            label_tensor[i] = torch.tensor([cls, *bbox], dtype=torch.float32)
+        
+        return img_tensor, label_tensor
+
+
+class CIoULoss(nn.Module):
+    """Complete IoU Loss implementation with gradient handling"""
+    def __init__(self, reduction: str = "mean"):
+        super().__init__()
+        self.reduction = reduction
+
+    def forward(self, pred_boxes: torch.Tensor, target_boxes: torch.Tensor) -> torch.Tensor:
+        pred_xy = pred_boxes[..., :2]
+        pred_wh = pred_boxes[..., 2:4]
+        pred_wh_half = pred_wh / 2.
+        pred_x1y1 = pred_xy - pred_wh_half
+        pred_x2y2 = pred_xy + pred_wh_half
+        
+        target_xy = target_boxes[..., :2]
+        target_wh = target_boxes[..., 2:4]
+        target_wh_half = target_wh / 2.
+        target_x1y1 = target_xy - target_wh_half
+        target_x2y2 = target_xy + target_wh_half
+        
+        inter_x1 = torch.max(pred_x1y1[..., 0], target_x1y1[..., 0])
+        inter_y1 = torch.max(pred_x1y1[..., 1], target_x1y1[..., 1])
+        inter_x2 = torch.min(pred_x2y2[..., 0], target_x2y2[..., 0])
+        inter_y2 = torch.min(pred_x2y2[..., 1], target_x2y2[..., 1])
+        
+        inter_area = torch.clamp(inter_x2 - inter_x1, 0) * torch.clamp(inter_y2 - inter_y1, 0)
+        pred_area = pred_wh[..., 0] * pred_wh[..., 1]
+        target_area = target_wh[..., 0] * target_wh[..., 1]
+        union_area = pred_area + target_area - inter_area
+        iou = inter_area / (union_area + 1e-8)
+        
+        c_x1 = torch.min(pred_x1y1[..., 0], target_x1y1[..., 0])
+        c_y1 = torch.min(pred_x1y1[..., 1], target_x1y1[..., 1])
+        c_x2 = torch.max(pred_x2y2[..., 0], target_x2y2[..., 0])
+        c_y2 = torch.max(pred_x2y2[..., 1], target_x2y2[..., 1])
+        c_area = (c_x2 - c_x1) * (c_y2 - c_y1) + 1e-8
+        
+        center_dist = (pred_xy[..., 0] - target_xy[..., 0]) **2 + (pred_xy[..., 1] - target_xy[..., 1])** 2
+        rho2 = center_dist / c_area
+        
+        v = (4 / (math.pi **2)) * torch.pow(torch.atan(pred_wh[..., 0]/pred_wh[..., 1]) - torch.atan(target_wh[..., 0]/target_wh[..., 1]), 2)
+        alpha = v / (1 - iou + v + 1e-8)
+        
+        ciou = iou - rho2 - alpha * v
+        loss = 1 - ciou
+        
+        if self.reduction == "mean":
+            return loss.mean()
+        elif self.reduction == "sum":
+            return loss.sum()
+        return loss
+
+
+class FocalLoss(nn.Module):
+    """Focal Loss for classification with adjustable gamma"""
+    def __init__(self, gamma: float = 2.0, reduction: str = "mean"):
+        super().__init__()
+        self.gamma = gamma
+        self.reduction = reduction
+        self.bce = nn.BCEWithLogitsLoss(reduction="none")
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        bce_loss = self.bce(pred, target)
+        pt = torch.exp(-bce_loss)
+        focal_loss = (1 - pt) ** self.gamma * bce_loss
+        
+        if self.reduction == "mean":
+            return focal_loss.mean()
+        elif self.reduction == "sum":
+            return focal_loss.sum()
+        return focal_loss
+
+
+class IVYOLOLoss(nn.Module):
+    """Combined loss for IV-YOLO: CIoU + Focal + Objectness"""
+    def __init__(self, num_classes: int, config: Configuration):
+        super().__init__()
+        self.num_classes = num_classes
+        self.box_loss = CIoULoss()
+        self.cls_loss = FocalLoss(gamma=2.0)
+        self.obj_loss = FocalLoss(gamma=1.0)
+        
+        self.box_weight = config.get("training.loss.box_weight", 5.0)
+        self.cls_weight = config.get("training.loss.cls_weight", 1.0)
+        self.obj_weight = config.get("training.loss.obj_weight", 1.0)
+
+    def forward(self, preds: torch.Tensor, targets: List[torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        B, N, C = preds.shape
+        device = preds.device
+        
+        pred_boxes = preds[..., :4]
+        pred_conf = preds[..., 4:5]
+        pred_cls = preds[..., 5:]
+        
+        target_boxes = []
+        target_conf = []
+        target_cls = []
+        
+        for b in range(B):
+            t = targets[b]
+            if t.numel() == 0:
+                tb = torch.zeros((0, 4), device=device)
+                tc = torch.zeros((N, 1), device=device)
+                tcls = torch.zeros((N, self.num_classes), device=device)
+            else:
+                tb = t[:, 1:5]
+                tc = torch.ones((len(t), 1), device=device)
+                tcls = F.one_hot(t[:, 0].long(), self.num_classes).float()
+                
+                pad_size = N - len(t)
+                if pad_size > 0:
+                    tb = F.pad(tb, (0, 0, 0, pad_size), value=0)
+                    tc = F.pad(tc, (0, 0, 0, pad_size), value=0)
+                    tcls = F.pad(tcls, (0, 0, 0, pad_size), value=0)
+            
+            target_boxes.append(tb)
+            target_conf.append(tc)
+            target_cls.append(tcls)
+        
+        target_boxes = torch.stack(target_boxes)
+        target_conf = torch.stack(target_conf)
+        target_cls = torch.stack(target_cls)
+        
+        mask = target_conf > 0
+        
+        box_loss = self.box_loss(pred_boxes[mask], target_boxes[mask]) if mask.any() else torch.tensor(0.0, device=device)
+        obj_loss = self.obj_loss(pred_conf, target_conf)
+        cls_loss = self.cls_loss(pred_cls[mask], target_cls[mask]) if mask.any() else torch.tensor(0.0, device=device)
+        
+        total_loss = (
+            self.box_weight * box_loss +
+            self.obj_weight * obj_loss +
+            self.cls_weight * cls_loss
+        )
+        
+        return total_loss, {
+            "box_loss": box_loss,
+            "obj_loss": obj_loss,
+            "cls_loss": cls_loss
+        }
+
+
+class EMA:
+    """Exponential Moving Average for model parameters"""
+    def __init__(self, model: nn.Module, decay: float = 0.9999):
+        self.model = model
+        self.decay = decay
+        self.shadow = {k: v.clone().detach() for k, v in model.named_parameters()}
+        self.backup = {}
+
+    def update(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                self.shadow[name].data = (
+                    self.decay * self.shadow[name].data +
+                    (1 - self.decay) * param.data
+                )
+
+    def apply_shadow(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                self.backup[name] = param.data
+                param.data = self.shadow[name].data
+
+    def restore(self):
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                param.data = self.backup[name]
+        self.backup = {}
+
+
+class Trainer:
+    """Training manager for IV-YOLO with advanced training strategies"""
+    def __init__(self, config: Configuration):
+        self.config = config
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._init_directories()
+        
+        self.model = IV_YOLO(config).to(self.device)
+        self.criterion = IVYOLOLoss(config.get("model.num_classes"), config).to(self.device)
+        
+        self.optimizer = self._build_optimizer()
+        self.scheduler = self._build_scheduler()
+        self.scaler = amp.GradScaler(enabled=config.get("training.mixed_precision"))
+        
+        self.ema = EMA(self.model, config.get("training.ema_decay")) if config.get("training.ema_decay") > 0 else None
+        self.metric = MeanAveragePrecision(class_metrics=True).to(self.device)
+        
+        self.train_loader, self.val_loader = self._build_dataloaders()
+        self.best_metric = -1.0
+
+    def _init_directories(self):
+        self.save_dir = self.config.get("logging.save_dir")
+        os.makedirs(self.save_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.save_dir, "checkpoints"), exist_ok=True)
+        with open(os.path.join(self.save_dir, "config.json"), "w") as f:
+            json.dump(self.config.config, f, indent=2)
+
+    def _build_optimizer(self) -> Optimizer:
+        params = self.model.parameters()
+        lr = self.config.get("training.lr")
+        weight_decay = self.config.get("training.weight_decay")
+        momentum = self.config.get("training.momentum")
+        
+        return torch.optim.SGD(
+            params,
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            nesterov=True
+        )
+
+    def _build_scheduler(self) -> _LRScheduler:
+        epochs = self.config.get("training.epochs")
+        warmup = self.config.get("training.warmup_epochs")
+        
+        def lr_lambda(epoch):
+            if epoch < warmup:
+                return (epoch + 1) / warmup
+            return 0.5 * (1 + math.cos(math.pi * (epoch - warmup) / (epochs - warmup)))
+        
+        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=lr_lambda)
+
+    def _build_dataloaders(self) -> Tuple[DataLoader, DataLoader]:
+        dataset = DRPDDataset(
+            self.config.get("data.img_dir"),
+            self.config.get("data.label_dir"),
+            self.config,
+            is_train=True
+        )
+        
+        val_split = self.config.get("data.val_split")
+        val_size = int(val_split * len(dataset))
+        train_size = len(dataset) - val_size
+        train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
+        
+        val_dataset = DRPDDataset(
+            self.config.get("data.img_dir"),
+            self.config.get("data.label_dir"),
+            self.config,
+            is_train=False
+        )
+        
+        batch_size = self.config.get("training.batch_size")
+        num_workers = os.cpu_count() // 2
+        
+        return (
+            DataLoader(
+                train_dataset,
+                batch_size=batch_size,
+                shuffle=True,
+                num_workers=num_workers,
+                pin_memory=True,
+                collate_fn=self._collate_fn
+            ),
+            DataLoader(
+                val_dataset,
+                batch_size=batch_size,
+                shuffle=False,
+                num_workers=num_workers,
+                pin_memory=True,
+                collate_fn=self._collate_fn
+            )
+        )
+
+    @staticmethod
+    def _collate_fn(batch: List[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        imgs = torch.stack([item[0] for item in batch])
+        labels = [item[1] for item in batch]
+        return imgs, labels
+
+    def _train_one_epoch(self, epoch: int) -> Dict[str, float]:
+        self.model.train()
+        total_loss = 0.0
+        loss_dict = {"box": 0.0, "obj": 0.0, "cls": 0.0}
+        log_interval = self.config.get("logging.log_interval")
+        
+        for i, (imgs, labels) in enumerate(self.train_loader):
+            imgs = imgs.to(self.device)
+            labels = [l.to(self.device) for l in labels]
+            
+            self.optimizer.zero_grad()
+            
+            with amp.autocast(enabled=self.config.get("training.mixed_precision")):
+                preds = self.model(imgs)
+                loss, losses = self.criterion(preds, labels)
+            
+            self.scaler.scale(loss).backward()
+            
+            grad_clip = self.config.get("training.grad_clip")
+            if grad_clip > 0:
+                self.scaler.unscale_(self.optimizer)
+                nn.utils.clip_grad_norm_(self.model.parameters(), grad_clip)
+            
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            
+            if self.ema is not None:
+                self.ema.update()
+            
+            total_loss += loss.item()
+            loss_dict["box"] += losses["box_loss"].item()
+            loss_dict["obj"] += losses["obj_loss"].item()
+            loss_dict["cls"] += losses["cls_loss"].item()
+            
+            if (i + 1) % log_interval == 0:
+                avg_loss = total_loss / (i + 1)
+                print(f"Epoch {epoch+1}, Iter {i+1}/{len(self.train_loader)}, Loss: {avg_loss:.4f}")
+        
+        epoch_loss = total_loss / len(self.train_loader)
+        for k in loss_dict:
+            loss_dict[k] /= len(self.train_loader)
+        
+        return {"total": epoch_loss, **loss_dict}
+
+    def _validate(self) -> Dict[str, float]:
+        self.model.eval()
+        if self.ema is not None:
+            self.ema.apply_shadow()
+        
+        self.metric.reset()
+        total_loss = 0.0
+        
+        with torch.no_grad():
+            for imgs, labels in self.val_loader:
+                imgs = imgs.to(self.device)
+                labels = [l.to(self.device) for l in labels]
+                
+                with amp.autocast(enabled=self.config.get("training.mixed_precision")):
+                    preds = self.model(imgs)
+                    loss, _ = self.criterion(preds, labels)
+                
+                total_loss += loss.item()
+                
+                target_list = []
+                for lbl in labels:
+                    if lbl.numel() == 0:
+                        target_list.append({"boxes": torch.empty((0, 4), device=self.device), "labels": torch.empty(0, dtype=torch.long, device=self.device)})
+                        continue
+                    boxes = lbl[:, 1:5] * self.config.get("model.img_size")
+                    boxes[:, 0] -= boxes[:, 2] / 2
+                    boxes[:, 1] -= boxes[:, 3] / 2
+                    boxes[:, 2] += boxes[:, 0]
+                    boxes[:, 3] += boxes[:, 1]
+                    target_list.append({"boxes": boxes, "labels": lbl[:, 0].long()})
+                
+                pred_boxes = preds[..., :4] * self.config.get("model.img_size")
+                pred_boxes[..., 0] -= pred_boxes[..., 2] / 2
+                pred_boxes[..., 1] -= pred_boxes[..., 3] / 2
+                pred_boxes[..., 2] += pred_boxes[..., 0]
+                pred_boxes[..., 3] += pred_boxes[..., 1]
+                
+                pred_conf = torch.sigmoid(preds[..., 4:5])
+                pred_cls = torch.argmax(preds[..., 5:], dim=-1)
+                
+                pred_list = []
+                for b in range(imgs.shape[0]):
+                    mask = pred_conf[b, :, 0] > self.config.get("model.head.conf_threshold")
+                    pred_list.append({
+                        "boxes": pred_boxes[b, mask],
+                        "scores": pred_conf[b, mask, 0],
+                        "labels": pred_cls[b, mask]
+                    })
+                
+                self.metric.update(pred_list, target_list)
+        
+        if self.ema is not None:
+            self.ema.restore()
+        
+        metrics = self.metric.compute()
+        val_loss = total_loss / len(self.val_loader)
+        
+        return {
+            "val_loss": val_loss,
+            "ap": metrics["map"].item(),
+            "ap50": metrics["map_50"].item(),
+            "ap75": metrics["map_75"].item(),
+            "ap_small": metrics["map_small"].item()
+        }
+
+    def train(self):
+        epochs = self.config.get("training.epochs")
+        val_interval = self.config.get("logging.val_interval")
+        best_metric_key = self.config.get("logging.save_best_metric")
+        
+        for epoch in range(epochs):
+            print(f"\nEpoch {epoch+1}/{epochs}")
+            train_metrics = self._train_one_epoch(epoch)
+            
+            print(f"Training Loss: {train_metrics['total']:.4f} "
+                  f"(Box: {train_metrics['box']:.4f}, "
+                  f"Obj: {train_metrics['obj']:.4f}, "
+                  f"Cls: {train_metrics['cls']:.4f})")
+            
+            self.scheduler.step()
+            
+            if (epoch + 1) % val_interval == 0:
+                val_metrics = self._validate()
+                print(f"Validation Loss: {val_metrics['val_loss']:.4f}")
+                print(f"mAP: {val_metrics['ap']:.4f}, "
+                      f"mAP50: {val_metrics['ap50']:.4f}, "
+                      f"mAP75: {val_metrics['ap75']:.4f}")
+                
+                if val_metrics[best_metric_key] > self.best_metric:
+                    self.best_metric = val_metrics[best_metric_key]
+                    torch.save({
+                        "epoch": epoch,
+                        "model_state_dict": self.model.state_dict(),
+                        "optimizer_state_dict": self.optimizer.state_dict(),
+                        "metrics": val_metrics
+                    }, os.path.join(self.save_dir, "checkpoints", "best.pth"))
+                    print(f"Saved best model (Best {best_metric_key}: {self.best_metric:.4f})")
+            
+            torch.save({
+                "epoch": epoch,
+                "model_state_dict": self.model.state_dict(),
+                "optimizer_state_dict": self.optimizer.state_dict()
+            }, os.path.join(self.save_dir, "checkpoints", "last.pth"))
+
+
+if __name__ == "__main__":
+    config = Configuration()
+    trainer = Trainer(config)
+    trainer.train()
